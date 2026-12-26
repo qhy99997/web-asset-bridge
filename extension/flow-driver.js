@@ -1,7 +1,21 @@
 "use strict";
 (() => {
-  if (window.__wabFlowDriverLoaded) return;
+  var FLOW_DRIVER_REVISION = 4;
+  if (
+    window.__wabFlowDriverRevision === FLOW_DRIVER_REVISION &&
+    typeof window.__wabFlowDriverTeardown === "function"
+  ) {
+    return;
+  }
+  const hasLegacyDriver = Boolean(window.__wabFlowDriverLoaded && typeof window.__wabFlowDriverTeardown !== "function");
+  if (typeof window.__wabFlowDriverTeardown === "function") {
+    try {
+      window.__wabFlowDriverTeardown();
+    } catch {
+    }
+  }
   window.__wabFlowDriverLoaded = true;
+  window.__wabFlowDriverRevision = FLOW_DRIVER_REVISION;
 
   // ../protocol/dist/errors.js
   var ErrorCode;
@@ -62,6 +76,7 @@
   var FLOW_UPSCALE_EXTRA_HEADERS = {
     "x-goog-ext-353267353-jspb": "[null,null,null,376118]"
   };
+  var FLOW_CHAT_RECAPTCHA_ACTION = "CHAT_GENERATION";
   var FLOW_UPSCALE_RECAPTCHA_ACTION = "IMAGE_GENERATION";
   var FLOW_IMAGE_RESOLUTIONS = ["1k", "2k", "4k", "8k"];
   var FLOW_UPSCALE_TIER_ENUM = {
@@ -1251,8 +1266,13 @@
     batchexecuteUrlTemplate: null,
     harvestedAtToken: null,
     harvestedBuildLabel: null,
-    recaptchaHint: null,
-    seenRecaptchaActions: [],
+    recaptchaHint:
+      window.__wabFlowRecaptchaHint && typeof window.__wabFlowRecaptchaHint === "object"
+        ? { ...window.__wabFlowRecaptchaHint }
+        : null,
+    seenRecaptchaActions: Array.isArray(window.__wabFlowSeenRecaptchaActions)
+      ? [...window.__wabFlowSeenRecaptchaActions]
+      : [],
     observedChannelRequests: 0,
     observedBatchexecuteRequests: 0,
     lastBatch: null,
@@ -1622,9 +1642,10 @@
       targets.push({ owner: api.enterprise, key: "execute" });
     }
     for (const { owner, key } of targets) {
-      const original = owner[key];
-      if (typeof original !== "function") continue;
-      if (original.__wabWrapped) continue;
+      const currentFn = owner[key];
+      if (typeof currentFn !== "function") continue;
+      if (currentFn.__wabWrapped && currentFn.__wabRevision === FLOW_DRIVER_REVISION) continue;
+      const original = typeof currentFn.__wabOriginal === "function" ? currentFn.__wabOriginal : currentFn;
       const wrapped = function wabGrecaptchaExecute(...args) {
         if (internalRecaptchaCallDepth === 0) {
           try {
@@ -1632,14 +1653,27 @@
             const opts = args[1];
             const action = typeof opts?.action === "string" && opts.action.trim().length > 0 ? opts.action.trim() : void 0;
             if (typeof siteKey === "string" && siteKey.length > 8) {
-              pageState.recaptchaHint = {
+              const nextHint = {
                 siteKey,
                 ...action ? { action } : {},
                 seenAt: Date.now()
               };
+              pageState.recaptchaHint = nextHint;
+              try {
+                window.__wabFlowRecaptchaHint = nextHint;
+                window.postMessage(
+                  { channel: BRIDGE_CHANNEL, type: "flow_recaptcha_hint", hint: nextHint },
+                  window.location.origin
+                );
+              } catch {
+              }
             }
             if (action && !pageState.seenRecaptchaActions.includes(action)) {
               pageState.seenRecaptchaActions.push(action);
+              try {
+                window.__wabFlowSeenRecaptchaActions = [...pageState.seenRecaptchaActions];
+              } catch {
+              }
             }
           } catch {
           }
@@ -1647,6 +1681,8 @@
         return original.apply(this, args);
       };
       wrapped.__wabWrapped = true;
+      wrapped.__wabRevision = FLOW_DRIVER_REVISION;
+      wrapped.__wabOriginal = original;
       try {
         owner[key] = wrapped;
       } catch {
@@ -2725,7 +2761,10 @@
         (id) => typeof id === "string" && id.length > 0
       )
     ]);
-    const recaptcha = await mintRecaptchaToken({ signal });
+    const recaptcha = await mintRecaptchaToken({
+      action: pageState.recaptchaHint?.action ?? FLOW_CHAT_RECAPTCHA_ACTION,
+      signal
+    });
     throwIfAborted(signal, "Flow submitTurn");
     const payload = buildCreationAgentPayload({
       prompt: params.prompt,
@@ -2931,6 +2970,242 @@
       elapsedMs: Date.now() - startedAt
     };
   }
+  async function pingAgentChannel(params, signal) {
+    throwIfAborted(signal, "Flow pingAgentChannel");
+    const prompt = typeof params.prompt === "string" && params.prompt.trim().length > 0 ? params.prompt.trim() : "hi";
+    if (!params.projectId) {
+      throw new FlowDriverError("INVALID_ARGS", "pingAgentChannel requires a projectId.");
+    }
+    const timeoutMs = Math.min(6e4, Math.max(5e3, params.timeoutMs ?? 22e3));
+    const noopTimeoutMs = Math.min(
+      timeoutMs,
+      Math.max(3e3, typeof params.noopTimeoutMs === "number" ? params.noopTimeoutMs : 12e3)
+    );
+    const startedAt = Date.now();
+    const deadline = startedAt + timeoutMs;
+    const seed = requireChannelSeed();
+    const chatId = typeof params.chatId === "string" && params.chatId.trim().length > 0 ? params.chatId.trim() : newUuid();
+    const requestedAction =
+      typeof params.action === "string" && params.action.trim().length > 0
+        ? params.action.trim()
+        : pageState.recaptchaHint?.action ?? FLOW_CHAT_RECAPTCHA_ACTION;
+    const recaptcha = await mintRecaptchaToken({ action: requestedAction, signal });
+    throwIfAborted(signal, "Flow pingAgentChannel");
+    const payload = buildCreationAgentPayload({
+      prompt,
+      projectId: params.projectId,
+      chatId,
+      recaptchaToken: recaptcha.token
+    });
+    pageState.poll = {
+      requests: 0,
+      statuses: [],
+      frames: 0,
+      noopFrames: 0,
+      nonNoopFrames: 0,
+      creationFrames: 0,
+      frameKinds: []
+    };
+    const channel = await openFlowChannel(seed, signal);
+    let noopFramesCount = 0;
+    let nonNoopFramesCount = 0;
+    let creationFramesCount = 0;
+    let replied = false;
+    let firstReplyAt = 0;
+    let serverErrorText = null;
+    const replyTextParts = [];
+    const seenReplyParts = /* @__PURE__ */ new Set();
+    const SERVER_ERROR_TEXT_RE =
+      /reCAPTCHA evaluation failed|PUBLIC_ERROR_|UNAUTHENTICATED|PERMISSION_DENIED|FAILED_PRECONDITION|RESOURCE_EXHAUSTED|QUOTA_EXCEEDED/i;
+    const extractReplyTexts = (frame) => {
+      walkJson(frame, (node) => {
+        if (typeof node !== "string") return void 0;
+        const t = node.replace(/\s+/g, " ").trim();
+        if (t.length < 2 || t.length > 400) return void 0;
+        if (SERVER_ERROR_TEXT_RE.test(t) && !serverErrorText) {
+          serverErrorText = t.slice(0, 180);
+        }
+        if (isUuidLike(t) || URL_RE.test(t) || t.startsWith("projects/") || t.startsWith("models/")) return void 0;
+        if (/^[A-Za-z0-9_./:-]{24,}$/.test(t) && !/\s/.test(t)) return void 0;
+        if (t === prompt || t === "noop" || t === "stop" || t === "close") return void 0;
+        if (!/[A-Za-z\u4e00-\u9fff]/.test(t)) return void 0;
+        if (!seenReplyParts.has(t)) {
+          seenReplyParts.add(t);
+          replyTextParts.push(t);
+        }
+        return void 0;
+      });
+    };
+    const abort = new AbortController();
+    const onCallerAbort = () => abort.abort(signal?.reason ?? "Cancelled");
+    if (signal) {
+      if (signal.aborted) {
+        abort.abort(signal.reason ?? "Cancelled");
+      } else {
+        signal.addEventListener("abort", onCallerAbort, { once: true });
+      }
+    }
+    const collect = (frames, source) => {
+      for (const frame of frames) {
+        if (source === "poll") {
+          if (pageState.poll.frameKinds.length < 12) {
+            pageState.poll.frameKinds.push(summarizeFrameKind(frame));
+          }
+          if (isNoopOnlyFrame(frame)) {
+            noopFramesCount++;
+            pageState.poll.noopFrames++;
+          } else {
+            nonNoopFramesCount++;
+            pageState.poll.nonNoopFrames++;
+            if (!isTransportControlFrame(frame)) {
+              creationFramesCount++;
+              pageState.poll.creationFrames++;
+              extractReplyTexts(frame);
+              if (serverErrorText) {
+                abort.abort("server_error");
+                return;
+              }
+              if (!replied) {
+                replied = true;
+                firstReplyAt = Date.now();
+              }
+              if (replyTextParts.join(" ").length >= 40) {
+                abort.abort("replied");
+              }
+            }
+          }
+        } else if (!isTransportControlFrame(frame)) {
+          creationFramesCount++;
+          extractReplyTexts(frame);
+          if (serverErrorText) {
+            abort.abort("server_error");
+            return;
+          }
+          if (!replied) {
+            replied = true;
+            firstReplyAt = Date.now();
+          }
+        }
+      }
+    };
+    const pollPromise = pollFlowChannelStream({
+      channel,
+      deadline,
+      signal: abort.signal,
+      onFrames: (frames) => collect(frames, "poll")
+    }).catch(() => {
+    });
+    let stalledNoopOnly = false;
+    let lookupStartedAt = Date.now();
+    try {
+      const ackFrames = await sendFlowChannelPayload(channel, payload, signal);
+      collect(ackFrames, "ack");
+      lookupStartedAt = Date.now();
+      while (Date.now() < deadline) {
+        throwIfAborted(signal, "Flow pingAgentChannel");
+        if (serverErrorText) break;
+        if (replied) {
+          const previewLen = replyTextParts.join(" ").length;
+          if (previewLen >= 40 || Date.now() - firstReplyAt >= 1800) {
+            abort.abort("replied");
+            break;
+          }
+        }
+        const elapsedSinceLookup = Date.now() - lookupStartedAt;
+        if (!replied && elapsedSinceLookup >= noopTimeoutMs && noopFramesCount > 0 && creationFramesCount === 0) {
+          stalledNoopOnly = true;
+          break;
+        }
+        await sleep(Math.min(250, Math.max(50, deadline - Date.now())), signal);
+      }
+    } finally {
+      signal?.removeEventListener("abort", onCallerAbort);
+      abort.abort();
+      await Promise.race([pollPromise, sleep(1e3).catch(() => {
+      })]);
+    }
+    throwIfAborted(signal, "Flow pingAgentChannel");
+    if (serverErrorText) {
+      const isCaptcha = /recaptcha|captcha|unusual_activity/i.test(serverErrorText);
+      const isAuth = /unauthenticated|permission_denied/i.test(serverErrorText);
+      const isQuota = /quota|resource_exhausted/i.test(serverErrorText);
+      const code = isCaptcha
+        ? "CAPTCHA_REQUIRED"
+        : isAuth
+          ? "AUTH_REQUIRED"
+          : isQuota
+            ? "QUOTA_EXCEEDED"
+            : "PROTOCOL_CHANGED";
+      throw new FlowDriverError(
+        code,
+        `Flow Agent 拒绝了 API 保活请求：${serverErrorText}`,
+        {
+          details: {
+            chatId,
+            serverMessage: serverErrorText,
+            recaptchaActionUsed: recaptcha.action ?? null,
+            seenRecaptchaActions: [...pageState.seenRecaptchaActions],
+            creationFrames: creationFramesCount,
+            noopFrames: noopFramesCount,
+            poll: { ...pageState.poll },
+            lastChannel: sanitizeChannelDiagnostics(pageState.lastChannel)
+          }
+        }
+      );
+    }
+    if (replied) {
+      const replyPreview = replyTextParts.join(" ").replace(/\s+/g, " ").trim().slice(0, 120) || null;
+      return {
+        ok: true,
+        method: "api",
+        chatId,
+        gsessionId: channel.gsessionId,
+        recaptchaActionUsed: recaptcha.action ?? null,
+        creationFrames: creationFramesCount,
+        noopFrames: noopFramesCount,
+        nonNoopFrames: nonNoopFramesCount,
+        replyPreview,
+        elapsedMs: Date.now() - startedAt
+      };
+    }
+    if (stalledNoopOnly) {
+      pageState.channelSeed = null;
+      pageState.seedSource = null;
+      try {
+        window.postMessage({ channel: BRIDGE_CHANNEL, type: "flow_channel_seed_invalidated" }, window.location.origin);
+      } catch {
+      }
+      throw new FlowDriverError(
+        "AUTH_REQUIRED",
+        `Flow WebChannel keepalive ping returned only noop frames (${noopFramesCount} noop, 0 creation) for ${Math.round((Date.now() - lookupStartedAt) / 1e3)}s; X-Server-Token appears expired.`,
+        {
+          details: {
+            chatId,
+            staleChannel: true,
+            noopFrames: noopFramesCount,
+            nonNoopFrames: nonNoopFramesCount,
+            creationFrames: creationFramesCount,
+            poll: { ...pageState.poll },
+            lastChannel: sanitizeChannelDiagnostics(pageState.lastChannel)
+          }
+        }
+      );
+    }
+    throw new FlowDriverError(
+      "TIMEOUT",
+      `Flow Agent did not reply to keepalive "${prompt}" within ${Math.round(timeoutMs / 1e3)}s.`,
+      {
+        details: {
+          chatId,
+          noopFrames: noopFramesCount,
+          nonNoopFrames: nonNoopFramesCount,
+          creationFrames: creationFramesCount,
+          poll: { ...pageState.poll },
+          lastChannel: sanitizeChannelDiagnostics(pageState.lastChannel)
+        }
+      }
+    );
+  }
   async function listProjects(signal) {
     const payload = await batchRpc(
       FLOW_RPC.listProjects,
@@ -3077,7 +3352,7 @@
       const rect = cur.getBoundingClientRect();
       if (
         rect.width >= Math.max(120, inputRect.width - 10) &&
-        rect.height <= Math.max(460, window.innerHeight * 0.6) &&
+        rect.height <= Math.max(inputRect.height + 240, window.innerHeight * 0.78) &&
         rect.height >= inputRect.height
       ) {
         const btns = queryAllDeep(cur, 'button, [role="button"], input[type="submit"]').filter((b) => isVisibleElement(b));
@@ -3240,6 +3515,21 @@
     if (strategy === "beforeinput") {
       selectAllInContentEditable(inputEl);
       try {
+        const biInsert = new InputEvent("beforeinput", {
+          bubbles: true,
+          cancelable: true,
+          composed: true,
+          data: promptText,
+          inputType: "insertText"
+        });
+        inputEl.dispatchEvent(biInsert);
+        if (normalizePromptSnippet(getInputText(inputEl)).length > 0) {
+          inputEl.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, data: promptText, inputType: "insertText" }));
+          return "beforeinput_insertText";
+        }
+      } catch {
+      }
+      try {
         const dt = new DataTransfer();
         dt.setData("text/plain", promptText);
         const bi = new InputEvent("beforeinput", {
@@ -3368,9 +3658,12 @@
 
     const EXCLUDE_RE =
       /(cancel|close|delete|remove|trash|clear|upload|attach|add_photo|add_circle|aspect|ratio|model|settings|tune|menu|more_vert|more_horiz|sign in|login|help|feedback|share|download|copy|edit|mic|voice|record|stop|expand|collapse|history|arrow_back|home|取消|关闭|删除|清除|上传|添加|附件|参考|比例|画幅|模型|设置|菜单|登录|帮助|反馈|分享|下载|复制|编辑|麦克风|语音|停止|返回|首页)/i;
+    const SUBMIT_ICON_RE = /arrow_forward|arrow_upward|arrow_right_alt|send_spark|prompt_submit|\bsend\b/i;
+    const EXACT_SUBMIT_LABEL_RE =
+      /^(?:开始生成|立即生成|生成|创建|发送|提交|发送消息|send|submit|generate|create|send message|send prompt|start generating)$/i;
     const POSITIVE_EN_RE =
       /(?:^|[^a-z])(create|generate|send|submit|run|go|east|north)(?:$|[^a-z])|arrow_forward|arrow_upward|arrow_right_alt|send_spark|auto_awesome|prompt_submit/i;
-    const POSITIVE_CJK_RE = /(生成|创建|发送|提交|创作|运行)/;
+    const POSITIVE_CJK_RE = /(开始生成|生成|创建|发送|提交|创作|运行)/;
 
     const scored = [];
     for (const btn of allButtons) {
@@ -3385,7 +3678,16 @@
       const transitionedEnabled = Boolean(prev?.wasDisabled && !meta.disabled);
       const visibleWordsText = meta.text.replace(meta.iconText, "").trim();
       const wordCount = visibleWordsText ? visibleWordsText.split(/\s+/).length : 0;
-      const isSuggestionChip = visibleWordsText.length > 14 || wordCount >= 3;
+      const hasSubmitIcon = SUBMIT_ICON_RE.test(meta.iconText) || SUBMIT_ICON_RE.test(meta.text);
+      const hasExactSubmitLabel =
+        EXACT_SUBMIT_LABEL_RE.test(meta.ariaLabel) || EXACT_SUBMIT_LABEL_RE.test(meta.title);
+      const isLargeCard = rect.width > 180 || rect.height > 64;
+      const hasLongCjkPhrase = /[\u4e00-\u9fff]{4,}/.test(visibleWordsText);
+      const isSuggestionChip =
+        meta.type !== "submit" &&
+        !hasSubmitIcon &&
+        !hasExactSubmitLabel &&
+        (isLargeCard || visibleWordsText.length > 14 || wordCount >= 3 || hasLongCjkPhrase);
       const excluded =
         EXCLUDE_RE.test(meta.combined) ||
         isSuggestionChip ||
@@ -3393,16 +3695,20 @@
 
       let score = 0;
       if (transitionedEnabled) score += 120;
-      if (meta.type === "submit") score += 50;
+      if (meta.type === "submit") score += 60;
+      if (hasExactSubmitLabel) score += 70;
+      if (hasSubmitIcon) score += 45;
       if (!isSuggestionChip && (POSITIVE_EN_RE.test(meta.combined) || POSITIVE_CJK_RE.test(meta.combined))) score += 65;
       if (inComposer) score += 25;
       if (dist < 180) score += 25;
       else if (dist <= 320) score += 15;
       const onRightSide = rect.right >= inputRect.right - 90 || rect.left >= inputRect.left + inputRect.width * 0.5;
       if (onRightSide) score += 20;
+      const isCompactButton = rect.width <= 72 && rect.height <= 72;
+      if (isCompactButton && onRightSide && !meta.hasPopup) score += 20;
       const isIconOnly = (meta.hasSvg || meta.iconText.length > 0) && visibleWordsText.length === 0;
       if (inComposer && onRightSide && isIconOnly && !meta.hasPopup) score += 25;
-      if (excluded) score -= 120;
+      if (excluded) score -= 180;
 
       scored.push({
         btn,
@@ -3488,13 +3794,51 @@
     inputEl.dispatchEvent(new KeyboardEvent("keypress", opts));
     inputEl.dispatchEvent(new KeyboardEvent("keyup", opts));
   }
+  function summarizeElementStructure(el, ancestorDepth = 3) {
+    if (!el || !(el instanceof HTMLElement)) return null;
+    const attrs = {};
+    for (const name of el.getAttributeNames?.() ?? []) {
+      if (/^(?:role|type|contenteditable|disabled|aria-label|aria-disabled|placeholder|jsaction|jscontroller|jsname|data-slate-editor|data-lexical-editor|data-testid|form|ng-reflect-|_ngcontent-|_nghost-)/i.test(name)) {
+        attrs[name] = String(el.getAttribute(name) ?? "").slice(0, 80);
+      }
+    }
+    const ancestors = [];
+    let cur = getParentAcrossShadow(el);
+    let depth = 0;
+    while (cur && cur !== document.body && depth < ancestorDepth) {
+      ancestors.push({
+        tag: cur.tagName,
+        className: typeof cur.className === "string" ? cur.className.slice(0, 80) : null,
+        jsaction: (cur.getAttribute?.("jsaction") || "").slice(0, 80) || null
+      });
+      cur = getParentAcrossShadow(cur);
+      depth++;
+    }
+    return {
+      tag: el.tagName,
+      className: typeof el.className === "string" ? el.className.slice(0, 120) : null,
+      attrs,
+      ancestors
+    };
+  }
   function summarizeComposerDiagnostics(inputEl, candidatesResult, insertStrategies, submitAttempts) {
     const rect = inputEl.getBoundingClientRect();
+    const primaryBtn = candidatesResult?.enabled?.[0]?.btn ?? null;
+    const primaryForm = primaryBtn ? primaryBtn.form || primaryBtn.closest?.("form") : inputEl.closest?.("form");
+    const g = window.grecaptcha ?? grecaptchaRef;
+    const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     return {
       url: sanitizeUrl(window.location.href).url,
       documentHasFocus: Boolean(document.hasFocus?.()),
+      visibilityState: document.visibilityState ?? null,
+      grecaptchaAvailable: Boolean(g?.enterprise?.execute || g?.execute),
+      recaptchaAction: pageState.recaptchaHint?.action ?? null,
+      seenRecaptchaActions: [...pageState.seenRecaptchaActions],
+      primaryBtnFormFound: Boolean(primaryForm),
+      primaryFormTag: primaryForm?.tagName ?? null,
+      activeElement: activeEl ? { tag: activeEl.tagName, role: activeEl.getAttribute("role") || null } : null,
       input: {
-        tag: inputEl.tagName,
+        ...summarizeElementStructure(inputEl, 4),
         role: inputEl.getAttribute("role") || null,
         contentEditable: inputEl.getAttribute("contenteditable") || null,
         slateEditor: inputEl.getAttribute("data-slate-editor") || null,
@@ -3506,6 +3850,7 @@
           height: Math.round(rect.height)
         }
       },
+      primaryBtn: primaryBtn ? summarizeElementStructure(primaryBtn, 3) : null,
       insertStrategies,
       submitAttempts,
       observedChannelRequests: pageState.observedChannelRequests,
@@ -3527,6 +3872,239 @@
         hasSvg: c.meta.hasSvg,
         rect: c.rect
       }))
+    };
+  }
+  function trySubmitOwningForm(inputEl, submitBtn) {
+    const form = submitBtn?.form || submitBtn?.closest?.("form") || inputEl?.closest?.("form") || null;
+    if (!form) return false;
+    try {
+      if (typeof form.requestSubmit === "function") {
+        if (submitBtn && (submitBtn.form === form || form.contains(submitBtn)) && !isButtonDisabled(submitBtn)) {
+          form.requestSubmit(submitBtn);
+        } else {
+          form.requestSubmit();
+        }
+        return true;
+      }
+    } catch {
+      try {
+        form.requestSubmit();
+        return true;
+      } catch {
+      }
+    }
+    try {
+      form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true, composed: true }));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  function clickDirectOrTouchTarget(el) {
+    try {
+      el.scrollIntoView({ block: "nearest", inline: "nearest" });
+    } catch {
+    }
+    el.click();
+  }
+  async function performDomComposerSubmit(options, signal) {
+    const {
+      inputEl,
+      text,
+      deadline,
+      extraSubmissionCheck,
+      contextLabel = "Flow DOM submit"
+    } = options;
+    throwIfAborted(signal, contextLabel);
+
+    clearPromptInput(inputEl);
+    await sleep(150, signal);
+    const preButtonSnapshot = snapshotComposerButtons(inputEl);
+    const promptSample = normalizePromptSnippet(text).slice(0, 24);
+    const insertStrategies = [];
+    const submitAttempts = [];
+
+    const waitForReadySubmit = async (maxMs) => {
+      const until = Math.min(deadline, Date.now() + maxMs);
+      let latest = findFlowSubmitCandidates(inputEl, preButtonSnapshot);
+      while (Date.now() < until) {
+        const currentText = normalizePromptSnippet(getInputText(inputEl));
+        const hasText =
+          promptSample.length === 0 ||
+          currentText.includes(promptSample) ||
+          currentText.length >= Math.min(12, promptSample.length);
+        const hasTransitioned = latest.enabled.some((c) => c.transitionedEnabled);
+        const hasStrongEnabled = latest.enabled.some((c) => c.score >= 70);
+        if (hasText && (hasTransitioned || hasStrongEnabled)) {
+          return { ready: true, hasText, candidates: latest };
+        }
+        await sleep(150, signal);
+        latest = findFlowSubmitCandidates(inputEl, preButtonSnapshot);
+      }
+      const currentText = normalizePromptSnippet(getInputText(inputEl));
+      const hasText =
+        promptSample.length === 0 ||
+        currentText.includes(promptSample) ||
+        currentText.length >= Math.min(12, promptSample.length);
+      return { ready: hasText && latest.enabled.length > 0, hasText, candidates: latest };
+    };
+
+    const insertWithStrategy = async (strat, waitMs) => {
+      clearPromptInput(inputEl);
+      await sleep(100, signal);
+      const used = setPromptInputValue(inputEl, text, strat);
+      insertStrategies.push(used);
+      const check = await waitForReadySubmit(waitMs);
+      return { used, check };
+    };
+
+    const isTextInput = inputEl.tagName === "TEXTAREA" || inputEl.tagName === "INPUT";
+    const strategiesToTry = isTextInput ? ["primary"] : ["primary", "paste", "beforeinput"];
+    let candidateInfo = null;
+    for (let i = 0; i < strategiesToTry.length; i++) {
+      const strat = strategiesToTry[i];
+      if (i > 0) {
+        clearPromptInput(inputEl);
+        await sleep(100, signal);
+      }
+      const used = setPromptInputValue(inputEl, text, strat);
+      insertStrategies.push(used);
+      const check = await waitForReadySubmit(strat === "primary" ? 900 : 750);
+      candidateInfo = check.candidates;
+      const anyTransitioned = candidateInfo.enabled.some((c) => c.transitionedEnabled);
+      const anyDisabledSubmitLooking = candidateInfo.all.some(
+        (c) => c.meta.disabled && !c.excluded && c.score >= 55
+      );
+      if (check.ready && (anyTransitioned || !anyDisabledSubmitLooking)) {
+        break;
+      }
+    }
+
+    const channelBefore = pageState.observedChannelRequests;
+    const urlBefore = window.location.href;
+    const textLenBefore = normalizePromptSnippet(getInputText(inputEl)).length;
+
+    const didSubmissionStart = () => {
+      if (pageState.observedChannelRequests > channelBefore) return "channel_request";
+      if (typeof extraSubmissionCheck === "function") {
+        const extraReason = extraSubmissionCheck();
+        if (extraReason) return extraReason;
+      }
+      if (window.location.href !== urlBefore) return "url_changed";
+      if (!document.contains(inputEl)) return "input_unmounted";
+      const curLen = normalizePromptSnippet(getInputText(inputEl)).length;
+      if (textLenBefore > 0 && curLen === 0) return "input_cleared";
+      if (textLenBefore >= 24 && curLen < textLenBefore * 0.4) return "input_shrunk";
+      return null;
+    };
+
+    const waitForSubmissionStart = async (maxMs) => {
+      const until = Math.min(deadline, Date.now() + maxMs);
+      while (Date.now() < until) {
+        throwIfAborted(signal, contextLabel);
+        const reason = didSubmissionStart();
+        if (reason) return reason;
+        await sleep(200, signal);
+      }
+      return didSubmissionStart();
+    };
+
+    const runSubmitSequence = async (tagPrefix) => {
+      let submitted = null;
+      candidateInfo = findFlowSubmitCandidates(inputEl, preButtonSnapshot);
+      const primaryBtn = candidateInfo.enabled[0] ?? null;
+
+      if (primaryBtn) {
+        submitAttempts.push({
+          method: `${tagPrefix}click_direct`,
+          score: primaryBtn.score,
+          transitionedEnabled: primaryBtn.transitionedEnabled,
+          label: primaryBtn.meta.ariaLabel || primaryBtn.meta.text || primaryBtn.meta.iconText || primaryBtn.btn.tagName
+        });
+        clickDirectOrTouchTarget(primaryBtn.btn);
+        submitted = await waitForSubmissionStart(3200);
+      }
+
+      if (!submitted && primaryBtn) {
+        const formSubmitted = trySubmitOwningForm(inputEl, primaryBtn.btn);
+        if (formSubmitted) {
+          submitAttempts.push({
+            method: `${tagPrefix}form_request_submit`,
+            label: primaryBtn.meta.ariaLabel || primaryBtn.meta.text || primaryBtn.btn.tagName
+          });
+          submitted = await waitForSubmissionStart(2400);
+        }
+      }
+
+      if (!submitted && primaryBtn) {
+        submitAttempts.push({
+          method: `${tagPrefix}click_reliable`,
+          score: primaryBtn.score,
+          transitionedEnabled: primaryBtn.transitionedEnabled,
+          label: primaryBtn.meta.ariaLabel || primaryBtn.meta.text || primaryBtn.meta.iconText || primaryBtn.btn.tagName
+        });
+        clickElementReliably(primaryBtn.btn);
+        submitted = await waitForSubmissionStart(2600);
+      }
+
+      if (!submitted) {
+        submitAttempts.push({ method: `${tagPrefix}enter_key` });
+        dispatchEnterKey(inputEl);
+        submitted = await waitForSubmissionStart(2200);
+      }
+
+      if (!submitted) {
+        submitAttempts.push({ method: `${tagPrefix}ctrl_meta_enter` });
+        dispatchEnterKey(inputEl, { ctrlKey: true });
+        dispatchEnterKey(inputEl, { metaKey: true });
+        trySubmitOwningForm(inputEl, primaryBtn?.btn ?? null);
+        submitted = await waitForSubmissionStart(1800);
+      }
+
+      if (!submitted) {
+        candidateInfo = findFlowSubmitCandidates(inputEl, preButtonSnapshot);
+        const secondaryBtn = candidateInfo.enabled.find((c) => c.btn !== primaryBtn?.btn && c.score >= 60) ?? null;
+        if (secondaryBtn) {
+          submitAttempts.push({
+            method: `${tagPrefix}click_secondary`,
+            score: secondaryBtn.score,
+            transitionedEnabled: secondaryBtn.transitionedEnabled,
+            label: secondaryBtn.meta.ariaLabel || secondaryBtn.meta.text || secondaryBtn.meta.iconText || secondaryBtn.btn.tagName
+          });
+          clickElementReliably(secondaryBtn.btn);
+          submitted = await waitForSubmissionStart(2200);
+        }
+      }
+
+      return submitted;
+    };
+
+    let submittedVia = await runSubmitSequence("");
+
+    // If execCommand left text in a rich contenteditable editor whose internal state wasn't synced,
+    // retry insertion with ClipboardEvent("paste") / InputEvent("beforeinput") and submit again.
+    if (!submittedVia && !isTextInput && Date.now() < deadline - 4000) {
+      for (const fallbackStrat of ["paste", "beforeinput"]) {
+        if (Date.now() >= deadline - 3000) break;
+        const alreadyUsed =
+          (fallbackStrat === "paste" && insertStrategies.some((s) => s.includes("paste"))) ||
+          (fallbackStrat === "beforeinput" && insertStrategies.some((s) => s.includes("beforeinput")));
+        if (alreadyUsed) continue;
+        const { check } = await insertWithStrategy(fallbackStrat, 900);
+        candidateInfo = check.candidates;
+        if (check.hasText) {
+          submittedVia = await runSubmitSequence(`${fallbackStrat}_`);
+          if (submittedVia) break;
+        }
+      }
+    }
+
+    return {
+      submittedVia,
+      channelBefore,
+      insertStrategies,
+      submitAttempts,
+      latestCandidates: findFlowSubmitCandidates(inputEl, preButtonSnapshot)
     };
   }
   function scanDomAssetImageUrls() {
@@ -3606,127 +4184,20 @@
       : `Generate one still image${aspectHint} immediately without asking clarifying questions: ${rawPrompt}`;
 
     try {
-      clearPromptInput(inputEl);
-      await sleep(150, signal);
-      const preButtonSnapshot = snapshotComposerButtons(inputEl);
-
-      const promptSample = normalizePromptSnippet(rawPrompt).slice(0, 24);
-      const insertStrategies = [];
-      const waitForReadySubmit = async (maxMs) => {
-        const until = Math.min(deadline, Date.now() + maxMs);
-        let latest = findFlowSubmitCandidates(inputEl, preButtonSnapshot);
-        while (Date.now() < until) {
-          const currentText = normalizePromptSnippet(getInputText(inputEl));
-          const hasText = promptSample.length === 0 || currentText.includes(promptSample) || currentText.length >= Math.min(12, promptSample.length);
-          const hasTransitioned = latest.enabled.some((c) => c.transitionedEnabled);
-          const hasStrongEnabled = latest.enabled.some((c) => c.score >= 70);
-          if (hasText && (hasTransitioned || hasStrongEnabled)) {
-            return { ready: true, hasText, candidates: latest };
-          }
-          await sleep(150, signal);
-          latest = findFlowSubmitCandidates(inputEl, preButtonSnapshot);
-        }
-        const currentText = normalizePromptSnippet(getInputText(inputEl));
-        const hasText = promptSample.length === 0 || currentText.includes(promptSample) || currentText.length >= Math.min(12, promptSample.length);
-        return { ready: hasText && latest.enabled.length > 0, hasText, candidates: latest };
-      };
-
-      const isTextInput = inputEl.tagName === "TEXTAREA" || inputEl.tagName === "INPUT";
-      const strategiesToTry = isTextInput ? ["primary"] : ["primary", "paste", "beforeinput"];
-      let candidateInfo = null;
-      for (const strat of strategiesToTry) {
-        if (strat !== "primary") {
-          clearPromptInput(inputEl);
-          await sleep(100, signal);
-        }
-        const used = setPromptInputValue(inputEl, domPromptText, strat);
-        insertStrategies.push(used);
-        const check = await waitForReadySubmit(strat === "primary" ? 800 : 700);
-        candidateInfo = check.candidates;
-        const anyTransitioned = candidateInfo.enabled.some((c) => c.transitionedEnabled);
-        const anyDisabledSubmitLooking = candidateInfo.all.some(
-          (c) => c.meta.disabled && !c.excluded && c.score >= 55
-        );
-        if (check.ready && (anyTransitioned || !anyDisabledSubmitLooking)) {
-          break;
-        }
-      }
-
-      const channelBefore = pageState.observedChannelRequests;
-      const batchBefore = pageState.observedBatchexecuteRequests;
-      const urlBefore = window.location.href;
-      const textLenBefore = normalizePromptSnippet(getInputText(inputEl)).length;
-      const didSubmissionStart = () => {
-        if (pageState.observedChannelRequests > channelBefore) return "channel_request";
-        if (pageState.observedBatchexecuteRequests > batchBefore) return "batchexecute_request";
-        if (capturedRecords.length > 0 || capturedCandidates.length > 0) return "media_observed";
-        if (window.location.href !== urlBefore) return "url_changed";
-        if (!document.contains(inputEl)) return "input_unmounted";
-        const curLen = normalizePromptSnippet(getInputText(inputEl)).length;
-        if (textLenBefore > 0 && curLen === 0) return "input_cleared";
-        if (textLenBefore >= 24 && curLen < textLenBefore * 0.4) return "input_shrunk";
-        return null;
-      };
-      const waitForSubmissionStart = async (maxMs) => {
-        const until = Math.min(deadline, Date.now() + maxMs);
-        while (Date.now() < until) {
-          const reason = didSubmissionStart();
-          if (reason) return reason;
-          await sleep(200, signal);
-        }
-        return didSubmissionStart();
-      };
-
-      const submitAttempts = [];
-      let submittedVia = null;
-
-      candidateInfo = findFlowSubmitCandidates(inputEl, preButtonSnapshot);
-      const primaryBtn = candidateInfo.enabled[0] ?? null;
-      if (primaryBtn) {
-        submitAttempts.push({
-          method: "click_primary",
-          score: primaryBtn.score,
-          transitionedEnabled: primaryBtn.transitionedEnabled,
-          label: primaryBtn.meta.ariaLabel || primaryBtn.meta.text || primaryBtn.meta.iconText || primaryBtn.btn.tagName
-        });
-        clickElementReliably(primaryBtn.btn);
-        submittedVia = await waitForSubmissionStart(2400);
-      }
+      const submitOutcome = await performDomComposerSubmit(
+        {
+          inputEl,
+          text: domPromptText,
+          deadline,
+          contextLabel: "Flow DOM warm-up submit",
+          extraSubmissionCheck: () =>
+            capturedRecords.length > 0 || capturedCandidates.length > 0 ? "media_observed" : null
+        },
+        signal
+      );
+      const { submittedVia, insertStrategies, submitAttempts, latestCandidates } = submitOutcome;
 
       if (!submittedVia) {
-        submitAttempts.push({ method: "enter_key" });
-        dispatchEnterKey(inputEl);
-        submittedVia = await waitForSubmissionStart(1800);
-      }
-
-      if (!submittedVia) {
-        submitAttempts.push({ method: "ctrl_enter_or_form" });
-        dispatchEnterKey(inputEl, { ctrlKey: true });
-        try {
-          const form = inputEl.closest?.("form");
-          if (form && typeof form.requestSubmit === "function") form.requestSubmit();
-        } catch {
-        }
-        submittedVia = await waitForSubmissionStart(1500);
-      }
-
-      if (!submittedVia) {
-        candidateInfo = findFlowSubmitCandidates(inputEl, preButtonSnapshot);
-        const secondaryBtn = candidateInfo.enabled.find((c) => c.btn !== primaryBtn?.btn && c.score >= 55) ?? null;
-        if (secondaryBtn) {
-          submitAttempts.push({
-            method: "click_secondary",
-            score: secondaryBtn.score,
-            transitionedEnabled: secondaryBtn.transitionedEnabled,
-            label: secondaryBtn.meta.ariaLabel || secondaryBtn.meta.text || secondaryBtn.meta.iconText || secondaryBtn.btn.tagName
-          });
-          clickElementReliably(secondaryBtn.btn);
-          submittedVia = await waitForSubmissionStart(2000);
-        }
-      }
-
-      if (!submittedVia) {
-        const latestCandidates = findFlowSubmitCandidates(inputEl, preButtonSnapshot);
         throw new FlowDriverError(
           "FLOW_TAB_NOT_READY",
           "已向 Flow 输入框写入提示词，但自动触发提交按钮与回车均未发起生成请求。",
@@ -3875,6 +4346,73 @@
       domMediaObservers.delete(onDomObserved);
     }
   }
+  async function domSendChatMessage(params, signal) {
+    throwIfAborted(signal, "Flow DOM chat message");
+    const rawText = typeof params.text === "string" && params.text.trim().length > 0 ? params.text.trim() : "hi";
+    const timeoutMs = Math.min(6e4, Math.max(10e3, params.timeoutMs ?? 25e3));
+    const startedAt = Date.now();
+    const deadline = startedAt + timeoutMs;
+
+    let inputEl = findFlowPromptInput();
+    const waitInputDeadline = Math.min(deadline, Date.now() + 10e3);
+    while (!inputEl && Date.now() < waitInputDeadline) {
+      await sleep(400, signal);
+      inputEl = findFlowPromptInput();
+    }
+    if (!inputEl) {
+      throw new FlowDriverError(
+        "FLOW_TAB_NOT_READY",
+        "未在 Flow 对话页找到可用的输入框，无法通过 DOM 发送保活消息。",
+        { userAction: "请确认 Flow 标签页已加载完成且处于项目对话界面。" }
+      );
+    }
+
+    const submitOutcome = await performDomComposerSubmit(
+      {
+        inputEl,
+        text: rawText,
+        deadline,
+        contextLabel: "Flow DOM chat message"
+      },
+      signal
+    );
+    const { submittedVia, channelBefore, insertStrategies, submitAttempts, latestCandidates } = submitOutcome;
+
+    if (!submittedVia) {
+      throw new FlowDriverError(
+        "FLOW_TAB_NOT_READY",
+        `已向 Flow 输入框写入 "${rawText}"，但自动触发提交按钮与回车均未发出请求。`,
+        {
+          userAction: "请查看浏览器中的 Flow 标签页，检查发送按钮状态或是否出现人机验证。",
+          details: summarizeComposerDiagnostics(inputEl, latestCandidates, insertStrategies, submitAttempts)
+        }
+      );
+    }
+
+    // Briefly wait for the frontend WebChannel request & /chat/<id> route update so credentials + chatId are captured.
+    const settleStart = Date.now();
+    const settleUntil = Math.min(deadline, settleStart + 5e3);
+    while (Date.now() < settleUntil) {
+      const hasNewChannel = pageState.observedChannelRequests > channelBefore;
+      const hasChatId = Boolean(extractChatIdFromLocation());
+      if (hasNewChannel && pageState.channelSeed && (hasChatId || Date.now() - settleStart >= 1500)) {
+        break;
+      }
+      await sleep(250, signal);
+    }
+
+    return {
+      ok: true,
+      method: "dom",
+      chatId: extractChatIdFromLocation(),
+      submittedVia,
+      hasChannelSeed: Boolean(pageState.channelSeed),
+      observedChannelRequests: Math.max(0, pageState.observedChannelRequests - channelBefore),
+      insertStrategies,
+      submitAttempts,
+      elapsedMs: Date.now() - startedAt
+    };
+  }
   async function handleRpc(method, params, signal) {
     switch (method) {
       case "probe":
@@ -3885,6 +4423,10 @@
         return ensureProject({ title: String(params.title ?? "Agent Bridge") }, signal);
       case "domSubmitPrompt":
         return domSubmitPrompt(params, signal);
+      case "domSendChatMessage":
+        return domSendChatMessage(params, signal);
+      case "pingAgentChannel":
+        return pingAgentChannel(params, signal);
       case "uploadRef":
         return uploadRef(
           {
@@ -3973,12 +4515,27 @@
     };
     pageState.seedSource = "restored";
   }
-  window.addEventListener("message", (event) => {
+  const onBridgeMessage = (event) => {
     if (event.source !== window) return;
     const seedMessage = event.data;
     if (seedMessage && seedMessage.channel === BRIDGE_CHANNEL && seedMessage.type === "restore_channel_seed") {
       try {
         applyRestoredSeed(seedMessage.seed);
+      } catch {
+      }
+      return;
+    }
+    if (seedMessage && seedMessage.channel === BRIDGE_CHANNEL && seedMessage.type === "restore_recaptcha_hint") {
+      try {
+        const h = seedMessage.hint;
+        if (h && typeof h === "object" && !pageState.recaptchaHint?.action) {
+          pageState.recaptchaHint = {
+            ...(typeof h.siteKey === "string" ? { siteKey: h.siteKey } : {}),
+            ...(typeof h.action === "string" ? { action: h.action } : {}),
+            seenAt: typeof h.seenAt === "number" ? h.seenAt : Date.now()
+          };
+          window.__wabFlowRecaptchaHint = pageState.recaptchaHint;
+        }
       } catch {
       }
       return;
@@ -4013,7 +4570,7 @@
     }
     const data = event.data;
     if (!data || data.channel !== BRIDGE_CHANNEL) return;
-    if (data.type === "flow_rpc_cancel") {
+    if (data.type === "flow_rpc_cancel_v2" || (!hasLegacyDriver && data.type === "flow_rpc_cancel")) {
       const cancelId = typeof data.id === "string" ? data.id : "";
       const controller2 = cancelId ? activeRpcControllers.get(cancelId) : void 0;
       if (controller2) {
@@ -4021,7 +4578,10 @@
       }
       return;
     }
-    if (data.type !== "flow_rpc") return;
+    const isV2Rpc = data.type === "flow_rpc_v2";
+    const isLegacyRpc = !hasLegacyDriver && data.type === "flow_rpc";
+    if (!isV2Rpc && !isLegacyRpc) return;
+    const replyType = isV2Rpc ? "flow_rpc_result_v2" : "flow_rpc_result";
     const id = typeof data.id === "string" ? data.id : "";
     const method = typeof data.method === "string" ? data.method : "";
     const params = data.params ?? {};
@@ -4030,18 +4590,32 @@
     activeRpcControllers.set(id, controller);
     void handleRpc(method, params, controller.signal).then((result) => {
       window.postMessage(
-        { channel: BRIDGE_CHANNEL, type: "flow_rpc_result", id, ok: true, result },
+        { channel: BRIDGE_CHANNEL, type: replyType, id, ok: true, result },
         window.location.origin
       );
     }).catch((err) => {
       window.postMessage(
-        { channel: BRIDGE_CHANNEL, type: "flow_rpc_result", id, ok: false, error: describeError(err) },
+        { channel: BRIDGE_CHANNEL, type: replyType, id, ok: false, error: describeError(err) },
         window.location.origin
       );
     }).finally(() => {
       activeRpcControllers.delete(id);
     });
-  });
+  };
+  window.addEventListener("message", onBridgeMessage);
+  window.__wabFlowDriverTeardown = () => {
+    try {
+      window.removeEventListener("message", onBridgeMessage);
+    } catch {
+    }
+    for (const controller of activeRpcControllers.values()) {
+      try {
+        controller.abort("Flow driver hot-reloaded");
+      } catch {
+      }
+    }
+    activeRpcControllers.clear();
+  };
   try {
     installHarvestHooks();
   } catch {
@@ -4056,6 +4630,7 @@
   }
   try {
     window.postMessage({ channel: BRIDGE_CHANNEL, type: "flow_driver_ready" }, window.location.origin);
+    window.postMessage({ channel: BRIDGE_CHANNEL, type: "flow_need_seed" }, window.location.origin);
   } catch {
   }
 })();

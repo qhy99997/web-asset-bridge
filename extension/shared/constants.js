@@ -12,8 +12,9 @@ export const BUILTIN_SITE_KINDS = Object.freeze({
 
 export const BUILTIN_SITES = Object.freeze(Object.keys(BUILTIN_SITE_KINDS));
 
-export const IDLE_KEEPALIVE_MIN_MINUTES = 20;
-export const IDLE_KEEPALIVE_MAX_MINUTES = 40;
+export const IDLE_KEEPALIVE_MIN_MINUTES = 55;
+export const IDLE_KEEPALIVE_MAX_MINUTES = 65;
+export const FLOW_KEEPALIVE_MESSAGE = "hi";
 
 export function computeNextIdleKeepaliveMs(
   minMinutes = IDLE_KEEPALIVE_MIN_MINUTES,

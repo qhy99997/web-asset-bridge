@@ -4,6 +4,7 @@ import { SiteAdapterRegistry } from "./adapters/registry.js";
 import { ensureTabReadyForMessaging, reinjectSiteScripts } from "./adapters/tab-utils.js";
 import {
   computeNextIdleKeepaliveMs,
+  FLOW_KEEPALIVE_MESSAGE,
   IDLE_KEEPALIVE_MAX_MINUTES,
   IDLE_KEEPALIVE_MIN_MINUTES,
   NATIVE_HOST_NAME,
@@ -35,7 +36,11 @@ const DEFAULT_CONFIG = {
   lastError: null,
   idleKeepalive: true,
   lastKeepaliveAt: null,
-  nextKeepaliveAt: null
+  nextKeepaliveAt: null,
+  lastKeepaliveStatus: null,
+  lastKeepaliveMethod: null,
+  lastKeepaliveDetail: null,
+  lastKeepaliveDiagnostics: null
 };
 
 const MAX_LOCAL_CAPTURES = 200;
@@ -97,6 +102,7 @@ const WEB_REQUEST_NOISE_HOSTS = new Set([
 ]);
 
 const FLOW_SEED_SESSION_KEY = "flowChannelSeed";
+const FLOW_RECAPTCHA_HINT_SESSION_KEY = "flowRecaptchaHint";
 const FLOWMUSIC_AUTH_SESSION_KEY = "flowMusicAuthSeed";
 const EXPECTED_FLOW_SEED_BASE_URL = `${FLOW_WEBCHANNEL_ORIGIN}${FLOW_WEBCHANNEL_PATH}`;
 const PENDING_WR_TTL_MS = 120_000;
@@ -159,7 +165,11 @@ async function loadConfigFromStorage() {
     "lastError",
     "idleKeepalive",
     "lastKeepaliveAt",
-    "nextKeepaliveAt"
+    "nextKeepaliveAt",
+    "lastKeepaliveStatus",
+    "lastKeepaliveMethod",
+    "lastKeepaliveDetail",
+    "lastKeepaliveDiagnostics"
   ]);
   config = {
     host: typeof stored.host === "string" && stored.host.trim() ? stored.host.trim() : "127.0.0.1",
@@ -179,7 +189,14 @@ async function loadConfigFromStorage() {
     lastError: typeof stored.lastError === "string" ? stored.lastError : null,
     idleKeepalive: typeof stored.idleKeepalive === "boolean" ? stored.idleKeepalive : true,
     lastKeepaliveAt: typeof stored.lastKeepaliveAt === "string" ? stored.lastKeepaliveAt : null,
-    nextKeepaliveAt: typeof stored.nextKeepaliveAt === "string" ? stored.nextKeepaliveAt : null
+    nextKeepaliveAt: typeof stored.nextKeepaliveAt === "string" ? stored.nextKeepaliveAt : null,
+    lastKeepaliveStatus: typeof stored.lastKeepaliveStatus === "string" ? stored.lastKeepaliveStatus : null,
+    lastKeepaliveMethod: typeof stored.lastKeepaliveMethod === "string" ? stored.lastKeepaliveMethod : null,
+    lastKeepaliveDetail: typeof stored.lastKeepaliveDetail === "string" ? stored.lastKeepaliveDetail : null,
+    lastKeepaliveDiagnostics:
+      stored.lastKeepaliveDiagnostics && typeof stored.lastKeepaliveDiagnostics === "object"
+        ? stored.lastKeepaliveDiagnostics
+        : null
   };
   configLoaded = true;
   return config;
@@ -363,6 +380,35 @@ async function clearFlowSeed() {
   }
 }
 
+async function saveFlowRecaptchaHint(rawHint) {
+  if (!rawHint || typeof rawHint !== "object") return false;
+  const siteKey = typeof rawHint.siteKey === "string" && rawHint.siteKey.trim().length > 8 ? rawHint.siteKey.trim() : null;
+  const action = typeof rawHint.action === "string" && rawHint.action.trim().length > 0 ? rawHint.action.trim() : null;
+  if (!siteKey && !action) return false;
+  const prev = await loadFlowRecaptchaHint();
+  const next = {
+    siteKey: siteKey ?? prev?.siteKey ?? null,
+    action: action ?? prev?.action ?? null,
+    seenAt: Date.now()
+  };
+  try {
+    await chrome.storage.session.set({ [FLOW_RECAPTCHA_HINT_SESSION_KEY]: next });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function loadFlowRecaptchaHint() {
+  try {
+    const stored = await chrome.storage.session.get([FLOW_RECAPTCHA_HINT_SESSION_KEY]);
+    const val = stored[FLOW_RECAPTCHA_HINT_SESSION_KEY];
+    return val && typeof val === "object" ? val : null;
+  } catch {
+    return null;
+  }
+}
+
 function isValidStoredFlowMusicAuthSeed(value) {
   if (!value || typeof value !== "object") return false;
   return (
@@ -531,6 +577,25 @@ async function refreshSiteStatuses(options = {}) {
   return task;
 }
 
+function enrichSitesWithKeepalive(sites) {
+  return (sites ?? []).map((s) => {
+    if (s.site !== "flow") return s;
+    return {
+      ...s,
+      keepalive: {
+        enabled: Boolean(config.idleKeepalive),
+        rangeMinutes: [IDLE_KEEPALIVE_MIN_MINUTES, IDLE_KEEPALIVE_MAX_MINUTES],
+        lastAt: config.lastKeepaliveAt ?? null,
+        nextAt: config.nextKeepaliveAt ?? null,
+        status: config.lastKeepaliveStatus ?? null,
+        method: config.lastKeepaliveMethod ?? null,
+        detail: config.lastKeepaliveDetail ?? null,
+        ...(config.lastKeepaliveDiagnostics ? { diagnostics: config.lastKeepaliveDiagnostics } : {})
+      }
+    };
+  });
+}
+
 async function sendStatusSnapshot(verifyAuth = true, site, extraOptions = {}) {
   const sites = await refreshSiteStatuses({
     ...(site ? { site } : {}),
@@ -539,13 +604,14 @@ async function sendStatusSnapshot(verifyAuth = true, site, extraOptions = {}) {
     autoOpen: extraOptions.autoOpen,
     allowReload: extraOptions.allowReload
   });
+  const enrichedSites = enrichSitesWithKeepalive(sites);
   sendWs({
     type: "ext:status",
     protocolVersion: PROTOCOL_VERSION,
     captureMode: config.captureMode,
-    sites
+    sites: enrichedSites
   });
-  return sites;
+  return enrichedSites;
 }
 
 function scheduleSiteStatusRefresh(site, delayMs = 350) {
@@ -787,11 +853,13 @@ async function handleDaemonMessage(rawText) {
     case "daemon:pong":
       break;
     case "daemon:request_status": {
-      const sites = await refreshSiteStatuses({
-        site: parsed.site,
-        verifyAuth: parsed.verifyAuth ?? true,
-        autoRecover: true
-      });
+      const sites = enrichSitesWithKeepalive(
+        await refreshSiteStatuses({
+          site: parsed.site,
+          verifyAuth: parsed.verifyAuth ?? true,
+          autoRecover: true
+        })
+      );
       sendWs({
         type: "ext:status",
         protocolVersion: PROTOCOL_VERSION,
@@ -1236,7 +1304,7 @@ async function buildPopupState(options = {}) {
   const stale = Date.now() - lastStatusCheckAt > 1500;
   let sites = latestSiteStatuses;
   if (options.forceRefresh || stale || sites.length < 2) {
-    sites = await refreshSiteStatuses({ verifyAuth: true, autoRecover: true });
+    sites = enrichSitesWithKeepalive(await refreshSiteStatuses({ verifyAuth: true, autoRecover: true }));
     if (wsState === "connected") {
       sendWs({
         type: "ext:status",
@@ -1264,6 +1332,10 @@ async function buildPopupState(options = {}) {
     idleKeepalive: Boolean(config.idleKeepalive),
     lastKeepaliveAt: config.lastKeepaliveAt ?? null,
     nextKeepaliveAt: config.nextKeepaliveAt ?? null,
+    lastKeepaliveStatus: config.lastKeepaliveStatus ?? null,
+    lastKeepaliveMethod: config.lastKeepaliveMethod ?? null,
+    lastKeepaliveDetail: config.lastKeepaliveDetail ?? null,
+    keepaliveMessage: FLOW_KEEPALIVE_MESSAGE,
     idleKeepaliveRangeMinutes: [IDLE_KEEPALIVE_MIN_MINUTES, IDLE_KEEPALIVE_MAX_MINUTES],
     lastError: config.lastError,
     flowStatus: sites.find((s) => s.site === "flow") ?? null,
@@ -1327,7 +1399,10 @@ async function scheduleIdleKeepaliveAlarm(options = {}) {
       }
     }
 
-    const delayMs = computeNextIdleKeepaliveMs(IDLE_KEEPALIVE_MIN_MINUTES, IDLE_KEEPALIVE_MAX_MINUTES);
+    const delayMs =
+      typeof options.delayMs === "number" && Number.isFinite(options.delayMs) && options.delayMs >= 60_000
+        ? Math.round(options.delayMs)
+        : computeNextIdleKeepaliveMs(IDLE_KEEPALIVE_MIN_MINUTES, IDLE_KEEPALIVE_MAX_MINUTES);
     const when = Date.now() + delayMs;
     const nextIso = new Date(when).toISOString();
     try {
@@ -1345,19 +1420,26 @@ async function scheduleIdleKeepaliveAlarm(options = {}) {
   return task;
 }
 
-async function runIdleKeepaliveTick() {
+async function runIdleKeepaliveTick(options = {}) {
+  const manual = Boolean(options.manual);
+  const preferDom = Boolean(options.preferDom);
   await ensureConfigLoaded();
-  if (!config.idleKeepalive) {
+  if (!manual && !config.idleKeepalive) {
     await scheduleIdleKeepaliveAlarm();
-    return;
+    return { ok: false, skipped: true, reason: "disabled", message: "保活开关已关闭。" };
   }
 
-  // Always schedule the next randomized slot first so a transient failure never stops keepalive
-  await scheduleIdleKeepaliveAlarm({ force: true });
+  // Always schedule the next 55–65 min randomized slot first so a transient failure never stops keepalive
+  if (config.idleKeepalive) {
+    await scheduleIdleKeepaliveAlarm({ force: true });
+  }
 
   // Never interfere while jobs are running
-  if (activeJobs.size > 0) return;
+  if (activeJobs.size > 0) {
+    return { ok: false, skipped: true, reason: "jobs_active", message: "当前有生成任务运行中，本次保活跳过。" };
+  }
 
+  let pingResult = null;
   try {
     const tabs = await chrome.tabs.query({
       url: ["https://flow.google.com/*", "https://www.flowmusic.app/*", "https://flowmusic.app/*"]
@@ -1372,9 +1454,99 @@ async function runIdleKeepaliveTick() {
         }
       }
     }
+
+    const flowAdapter = registry.get("flow");
+    if (flowAdapter && typeof flowAdapter.pingFlowAgent === "function") {
+      try {
+        pingResult = await flowAdapter.pingFlowAgent({
+          message: FLOW_KEEPALIVE_MESSAGE,
+          manual,
+          preferDom
+        });
+      } catch (err) {
+        const wabErr = WabError.fromUnknown(err);
+        pingResult = {
+          ok: false,
+          skipped: false,
+          reason: wabErr.code,
+          message: wabErr.message,
+          details: wabErr.details ?? null
+        };
+      }
+    }
+
+    let musicKeepaliveResult = null;
+    const flowMusicAdapter = registry.get("flowmusic");
+    if (flowMusicAdapter && typeof flowMusicAdapter.keepaliveFlowMusic === "function") {
+      try {
+        musicKeepaliveResult = await flowMusicAdapter.keepaliveFlowMusic({ manual });
+      } catch (err) {
+        const wabErr = WabError.fromUnknown(err);
+        musicKeepaliveResult = {
+          ok: false,
+          skipped: false,
+          refreshed: false,
+          reason: wabErr.code,
+          message: wabErr.message
+        };
+      }
+    }
+
+    if (pingResult?.reason === "tab_active_deferred" && config.idleKeepalive) {
+      await scheduleIdleKeepaliveAlarm({ force: true, delayMs: 5 * 60_000 });
+    }
+
+    const nowIso = new Date().toISOString();
+    const statusTag = pingResult?.ok
+      ? `ok_${pingResult.method || "api"}`
+      : pingResult?.skipped
+        ? `skipped_${pingResult.reason || "idle"}`
+        : "failed";
+    const musicNote =
+      musicKeepaliveResult?.refreshed || (musicKeepaliveResult && !musicKeepaliveResult.ok && !musicKeepaliveResult.skipped)
+        ? ` ｜ ${musicKeepaliveResult.message}`
+        : "";
+    const combinedDetail = `${pingResult?.message ?? "已完成保活检查"}${musicNote}`;
+    const diagnostics = pingResult
+      ? sanitizeJsonValue({
+          ok: Boolean(pingResult.ok),
+          skipped: Boolean(pingResult.skipped),
+          method: pingResult.method ?? null,
+          reason: pingResult.reason ?? null,
+          chatId: pingResult.chatId ?? null,
+          reusedChat: pingResult.reusedChat ?? null,
+          submittedVia: pingResult.submittedVia ?? null,
+          replyPreview: pingResult.replyPreview ?? null,
+          hasChannelSeed: pingResult.hasChannelSeed ?? null,
+          elapsedMs: pingResult.elapsedMs ?? null,
+          ...(musicKeepaliveResult ? { flowmusic: musicKeepaliveResult } : {}),
+          ...(pingResult.details ? { details: sanitizeErrorDetails(pingResult.details) } : {})
+        })
+      : null;
+    await savePartialConfig({
+      lastKeepaliveAt: nowIso,
+      lastKeepaliveStatus: statusTag,
+      lastKeepaliveMethod: pingResult?.ok ? (pingResult.method ?? null) : null,
+      lastKeepaliveDetail: combinedDetail,
+      lastKeepaliveDiagnostics: diagnostics
+    });
     await sendStatusSnapshot(true, undefined, { autoRecover: true });
-    await savePartialConfig({ lastKeepaliveAt: new Date().toISOString() });
-  } catch {
+    return {
+      ...(pingResult ?? { ok: true, skipped: false }),
+      message: combinedDetail,
+      ...(musicKeepaliveResult ? { flowmusic: musicKeepaliveResult } : {})
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    await savePartialConfig({
+      lastKeepaliveAt: new Date().toISOString(),
+      lastKeepaliveStatus: "failed",
+      lastKeepaliveMethod: null,
+      lastKeepaliveDetail: msg,
+      lastKeepaliveDiagnostics: sanitizeJsonValue({ ok: false, reason: "internal_error", message: msg })
+    });
+    await sendStatusSnapshot(false, "flow");
+    return { ok: false, skipped: false, reason: "internal_error", message: msg };
   }
 }
 
@@ -1400,7 +1572,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 chrome.runtime.onInstalled.addListener(() => {
   setupKeepaliveAlarm();
   void ensureConfigLoaded()
-    .then(() => scheduleIdleKeepaliveAlarm())
+    .then(() => scheduleIdleKeepaliveAlarm({ force: true }))
     .then(() => bootstrapViaNativeHost({ force: true, startDaemon: true }))
     .then(() => connectWebSocket(true))
     .then(() => reinjectAllOpenSiteTabs())
@@ -1478,6 +1650,24 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       void loadFlowSeed()
         .then((seed) => sendResponse({ ok: true, seed }))
         .catch(() => sendResponse({ ok: false, seed: null }));
+      return true;
+    }
+    case "flow:recaptcha_hint_harvested": {
+      if (!isTrustedFlowTopFrameSender(sender)) {
+        sendResponse({ ok: false, error: "Untrusted recaptcha hint sender." });
+        return false;
+      }
+      void saveFlowRecaptchaHint(msg.hint).then(() => sendResponse({ ok: true }));
+      return true;
+    }
+    case "flow:get_recaptcha_hint": {
+      if (!isTrustedFlowTopFrameSender(sender)) {
+        sendResponse({ ok: false, hint: null, error: "Untrusted recaptcha hint requester." });
+        return false;
+      }
+      void loadFlowRecaptchaHint()
+        .then((hint) => sendResponse({ ok: true, hint }))
+        .catch(() => sendResponse({ ok: false, hint: null }));
       return true;
     }
     case "flow:clear_seed": {
@@ -1694,6 +1884,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         .then(() => scheduleIdleKeepaliveAlarm({ force: enabled }))
         .then(() => buildPopupState({ forceRefresh: false }))
         .then((state) => sendResponse(state))
+        .catch((err) =>
+          sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) })
+        );
+      return true;
+    }
+    case "popup:trigger_keepalive_now": {
+      const preferDom = Boolean(msg.preferDom);
+      void runIdleKeepaliveTick({ manual: true, preferDom })
+        .then(async (keepaliveResult) => {
+          const state = await buildPopupState({ forceRefresh: false });
+          return { ...state, keepaliveResult };
+        })
+        .then((payload) => sendResponse(payload))
         .catch((err) =>
           sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) })
         );

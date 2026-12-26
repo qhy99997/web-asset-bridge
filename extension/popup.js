@@ -24,6 +24,8 @@
 
   const keepaliveToggle = document.getElementById("keepalive-toggle");
   const keepaliveDetail = document.getElementById("keepalive-detail");
+  const keepaliveStatus = document.getElementById("keepalive-status");
+  const keepaliveNowBtn = document.getElementById("keepalive-now-btn");
 
   const manualDrawer = document.getElementById("manual-drawer");
   const pairingModeTag = document.getElementById("pairing-mode-tag");
@@ -196,17 +198,24 @@
     const keepaliveOn = Boolean(state.idleKeepalive);
     const [minM, maxM] = Array.isArray(state.idleKeepaliveRangeMinutes)
       ? state.idleKeepaliveRangeMinutes
-      : [20, 40];
+      : [55, 65];
+    const pingMsg = typeof state.keepaliveMessage === "string" && state.keepaliveMessage ? state.keepaliveMessage : "hi";
     keepaliveToggle.checked = keepaliveOn;
     if (keepaliveOn) {
-      const parts = [`已开启（${minM}–${maxM} 分钟随机，任务中不打扰）`];
+      const parts = [`每 ${minM}–${maxM} 分钟随机发 "${pingMsg}"（仅已开页时执行）`];
       const nextStr = formatShortTime(state.nextKeepaliveAt);
       const lastStr = formatShortTime(state.lastKeepaliveAt);
       if (nextStr) parts.push(`下次 ${nextStr}`);
       if (lastStr) parts.push(`上次 ${lastStr}`);
       keepaliveDetail.textContent = parts.join(" · ");
     } else {
-      keepaliveDetail.textContent = `已关闭 · 开启后空闲时每隔 ${minM}–${maxM} 分钟随机轻保活防休眠`;
+      keepaliveDetail.textContent = `已关闭 · 开启后每 ${minM}–${maxM} 分钟随机向 Flow Agent 发 "${pingMsg}"`;
+    }
+    if (state.lastKeepaliveDetail) {
+      keepaliveStatus.textContent = withTime(state.lastKeepaliveDetail, state.lastKeepaliveAt);
+      keepaliveStatus.classList.remove("hidden");
+    } else {
+      keepaliveStatus.classList.add("hidden");
     }
 
     captureToggle.checked = Boolean(state.captureMode);
@@ -329,6 +338,36 @@
     } finally {
       keepaliveToggle.disabled = false;
     }
+  });
+
+  async function triggerKeepaliveTest() {
+    const seq = ++stateSeq;
+    keepaliveNowBtn.disabled = true;
+    keepaliveStatus.textContent = "正在通过 API 静默向 Flow Agent 发送 \"hi\"...";
+    keepaliveStatus.classList.remove("hidden");
+    try {
+      const res = await sendBg({ type: "popup:trigger_keepalive_now", preferDom: false });
+      if (res?.ok) {
+        renderIfLatest(seq, res);
+        const kr = res.keepaliveResult;
+        if (kr?.message) {
+          keepaliveStatus.textContent = withTime(kr.message, res.lastKeepaliveAt);
+          keepaliveStatus.classList.remove("hidden");
+        }
+      } else {
+        keepaliveStatus.textContent = `保活执行失败：${res?.error ?? "未知错误"}`;
+        keepaliveStatus.classList.remove("hidden");
+      }
+    } catch (err) {
+      keepaliveStatus.textContent = `保活执行异常：${err instanceof Error ? err.message : String(err)}`;
+      keepaliveStatus.classList.remove("hidden");
+    } finally {
+      keepaliveNowBtn.disabled = false;
+    }
+  }
+
+  keepaliveNowBtn.addEventListener("click", () => {
+    void triggerKeepaliveTest();
   });
 
   captureToggle.addEventListener("change", async () => {

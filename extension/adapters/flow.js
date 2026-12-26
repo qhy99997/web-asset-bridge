@@ -2,6 +2,7 @@ import { createErrorPayload, ErrorCode, WabError } from "../shared/errors.js";
 import {
   buildFlowDownloadCandidates,
   FLOW_ASPECT_RATIO_ENUM,
+  FLOW_CHAT_RECAPTCHA_ACTION,
   FLOW_DEFAULT_IMAGE_MODEL_KEY,
   FLOW_IMAGE_RESOLUTIONS,
   normalizeFlowProjectId,
@@ -29,6 +30,9 @@ const FLOW_TAB_RELOAD_HINT =
   "点击扩展弹窗顶部的「一键修复与重连」，或刷新 https://flow.google.com/ 标签页后重试。";
 const MAX_PROJECT_IMAGES = 8;
 const PROJECT_STORAGE_KEY = "flowAgentBridgeProjectId";
+const DOM_KEEPALIVE_CHAT_STORAGE_KEY = "flowKeepaliveDomChatId";
+const API_KEEPALIVE_CHAT_STORAGE_KEY = "flowKeepaliveApiChatId";
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function scoreFlowTab(tab) {
   const url = tab.url ?? "";
@@ -203,10 +207,7 @@ async function readStoredProjectId() {
   try {
     const stored = await chrome.storage.local.get([PROJECT_STORAGE_KEY]);
     const value = stored[PROJECT_STORAGE_KEY];
-    return typeof value === "string" &&
-      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)
-      ? value
-      : null;
+    return typeof value === "string" && UUID_RE.test(value) ? value : null;
   } catch {
     return null;
   }
@@ -216,6 +217,73 @@ async function storeProjectId(projectId) {
   try {
     await chrome.storage.local.set({ [PROJECT_STORAGE_KEY]: projectId });
   } catch {
+  }
+}
+
+async function readStoredUuid(key) {
+  try {
+    const stored = await chrome.storage.local.get([key]);
+    const value = stored[key];
+    return typeof value === "string" && UUID_RE.test(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+async function storeUuid(key, value) {
+  if (typeof value !== "string" || !UUID_RE.test(value)) return;
+  try {
+    await chrome.storage.local.set({ [key]: value });
+  } catch {
+  }
+}
+
+async function clearStoredKey(key) {
+  try {
+    await chrome.storage.local.remove([key]);
+  } catch {
+  }
+}
+
+async function readStoredDomKeepaliveChatId() {
+  return readStoredUuid(DOM_KEEPALIVE_CHAT_STORAGE_KEY);
+}
+
+async function storeDomKeepaliveChatId(chatId) {
+  return storeUuid(DOM_KEEPALIVE_CHAT_STORAGE_KEY, chatId);
+}
+
+async function readStoredApiKeepaliveChatId() {
+  return readStoredUuid(API_KEEPALIVE_CHAT_STORAGE_KEY);
+}
+
+async function storeApiKeepaliveChatId(chatId) {
+  return storeUuid(API_KEEPALIVE_CHAT_STORAGE_KEY, chatId);
+}
+
+function chatIdFromUrl(url) {
+  const match = /\/chat\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i.exec(url);
+  return match?.[1] ?? null;
+}
+
+function generateUuid() {
+  if (typeof crypto?.randomUUID === "function") return crypto.randomUUID();
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+async function isTabFocusedByUser(tab) {
+  if (!tab?.active) return false;
+  if (tab.windowId === undefined) return true;
+  try {
+    const win = await chrome.windows.get(tab.windowId);
+    return Boolean(win?.focused);
+  } catch {
+    return Boolean(tab.active);
   }
 }
 
@@ -423,6 +491,10 @@ export class FlowSiteAdapter {
         tabId: tab.id,
         tabUrl: reply.url ?? tab.url,
         ...(reply.accountHint ? { accountHint: reply.accountHint } : {}),
+        ...(probe?.grecaptcha?.action ? { recaptchaAction: probe.grecaptcha.action } : {}),
+        ...(Array.isArray(probe?.grecaptcha?.seenRecaptchaActions) && probe.grecaptcha.seenRecaptchaActions.length > 0
+          ? { seenRecaptchaActions: probe.grecaptcha.seenRecaptchaActions }
+          : {}),
         checkedAt
       };
     }
@@ -495,6 +567,271 @@ export class FlowSiteAdapter {
       probe = await this.probeTab(tabId, 10_000, ctx.signal);
     }
     return probe;
+  }
+
+  async ensureKeepaliveChatPage(tabId, projectId, chatId, signal) {
+    signal?.throwIfAborted();
+    let probe = await this.probeTab(tabId, 10_000, signal);
+    const navigateTo = async (suffix) => {
+      await chrome.tabs.update(tabId, {
+        url: `https://flow.google.com${suffix}`
+      });
+      await waitForTabComplete(tabId, 18_000, signal);
+      await sleep(1100, signal);
+      const tab = await chrome.tabs.get(tabId);
+      await ensureTabReadyForMessaging(tab, { signal });
+      return await this.probeTab(tabId, 10_000, signal);
+    };
+
+    const targetSuffix = chatId ? `/project/${projectId}/chat/${chatId}` : `/project/${projectId}/chat/new`;
+    const targetPattern = new RegExp(
+      `${targetSuffix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:[/?#]|$)`,
+      "i"
+    );
+    if (!targetPattern.test(probe.url)) {
+      probe = await navigateTo(targetSuffix);
+    }
+
+    // If navigating to an old chatId got redirected back to the project gallery (no /chat/ segment),
+    // clear the stale DOM chatId and open /chat/new instead.
+    if (chatId && !/\/chat\//i.test(probe.url)) {
+      await clearStoredKey(DOM_KEEPALIVE_CHAT_STORAGE_KEY);
+      probe = await navigateTo(`/project/${projectId}/chat/new`);
+    }
+    return probe;
+  }
+
+  async pingFlowAgent(options = {}) {
+    const message =
+      typeof options.message === "string" && options.message.trim().length > 0
+        ? options.message.trim()
+        : "hi";
+    const manual = Boolean(options.manual);
+    const preferDom = Boolean(options.preferDom);
+    const signal = options.signal;
+
+    // Never open a new Flow tab for keepalive; only keep alive when the user already has one open.
+    const candidateTabs = await findOrderedFlowTabs();
+    if (candidateTabs.length === 0) {
+      return {
+        ok: false,
+        skipped: true,
+        reason: "no_flow_tab",
+        message: "未打开 Google Flow 标签页，本次保活跳过。"
+      };
+    }
+
+    const readiness = await this.checkReadiness({
+      verifyAuth: true,
+      autoRecover: true,
+      autoOpen: false,
+      allowReload: !candidateTabs[0]?.active,
+      signal
+    });
+    if (!readiness.ready || readiness.tabId === undefined) {
+      return {
+        ok: false,
+        skipped: true,
+        reason: readiness.status || "tab_not_ready",
+        message: readiness.error?.message ?? "Google Flow 标签页未就绪或未登录，本次保活跳过。"
+      };
+    }
+
+    const tabId = readiness.tabId;
+    let projectId = await readStoredProjectId();
+    if (!projectId) {
+      projectId = projectIdFromUrl(readiness.tabUrl ?? "");
+    }
+    if (!projectId) {
+      const resolved = await callFlowDriver(
+        tabId,
+        "ensureProject",
+        { title: AGENT_BRIDGE_PROJECT_TITLE },
+        30_000,
+        signal
+      );
+      projectId = resolved?.projectId ?? null;
+    }
+    if (!projectId) {
+      return {
+        ok: false,
+        skipped: false,
+        reason: "project_unavailable",
+        message: "无法解析 Flow 保活项目 ID。"
+      };
+    }
+    await storeProjectId(projectId);
+
+    // Do not contend with an active generation job on the same project.
+    if (projectLockQueues.get(projectId)?.locked) {
+      return {
+        ok: false,
+        skipped: true,
+        reason: "project_busy",
+        message: "当前 Flow 项目正有生图任务在运行，本次保活跳过。"
+      };
+    }
+
+    const releaseProjectLock = await acquireProjectLock(projectId, signal);
+    try {
+      let probe = await this.probeTab(tabId, 10_000, signal);
+      if (!probe.hasAtToken) {
+        return {
+          ok: false,
+          skipped: true,
+          reason: "auth_required",
+          message: "Flow 会话令牌不可用，需在页面刷新或重新登录。"
+        };
+      }
+
+      const storedDomChatId = await readStoredDomKeepaliveChatId();
+      const storedApiChatId = await readStoredApiKeepaliveChatId();
+      const currentPageChatId = chatIdFromUrl(probe.url ?? "");
+      let apiAttemptError = null;
+
+      // 1) Prefer silent WebChannel API ping when channel credentials are already warm (never navigates user's tab!).
+      if (!preferDom && probe.hasChannelSeed) {
+        if (!probe.grecaptcha?.executeAvailable) {
+          const gDeadline = Date.now() + 8_000;
+          while (Date.now() < gDeadline && !probe.grecaptcha?.executeAvailable) {
+            await sleep(600, signal);
+            probe = await this.probeTab(tabId, 5_000, signal);
+          }
+        }
+        if (probe.grecaptcha?.executeAvailable) {
+          const apiChatId = storedDomChatId ?? storedApiChatId ?? currentPageChatId ?? generateUuid();
+          try {
+            const apiRes = await callFlowDriver(
+              tabId,
+              "pingAgentChannel",
+              {
+                projectId,
+                chatId: apiChatId,
+                prompt: message,
+                action: probe.grecaptcha?.action ?? FLOW_CHAT_RECAPTCHA_ACTION,
+                timeoutMs: 22_000,
+                noopTimeoutMs: 12_000
+              },
+              26_000,
+              signal
+            );
+            await storeApiKeepaliveChatId(apiRes.chatId ?? apiChatId);
+            const replySuffix = apiRes.replyPreview ? ` · 回复：「${apiRes.replyPreview}」` : "";
+            const shortChat = String(apiRes.chatId ?? apiChatId).slice(0, 8);
+            return {
+              ok: true,
+              skipped: false,
+              method: "api",
+              projectId,
+              chatId: apiRes.chatId ?? apiChatId,
+              reusedChat: Boolean(storedDomChatId || storedApiChatId || currentPageChatId),
+              recaptchaActionUsed: apiRes.recaptchaActionUsed ?? null,
+              creationFrames: apiRes.creationFrames ?? 0,
+              replyPreview: apiRes.replyPreview ?? null,
+              elapsedMs: apiRes.elapsedMs ?? 0,
+              message: `API 静默发送 "${message}" 成功（会话 ${shortChat}，未切页）${replySuffix}`
+            };
+          } catch (err) {
+            const wabErr = WabError.fromUnknown(err);
+            apiAttemptError = wabErr;
+            const isStaleChannel =
+              wabErr.code === ErrorCode.FLOW_TAB_NOT_READY ||
+              wabErr.details?.staleChannel === true ||
+              (wabErr.code === ErrorCode.AUTH_REQUIRED &&
+                /noop|X-Server-Token|channel/i.test(wabErr.message));
+            if (isStaleChannel) {
+              await this.invalidateFlowSeed(tabId);
+              return {
+                ok: false,
+                skipped: false,
+                reason: "channel_expired",
+                message: "Flow 通道凭据（X-Server-Token）已过期，请在 Flow 页面手动发一次 \"hi\" 重新激活通道。",
+                details: wabErr.details ?? null
+              };
+            }
+            throw wabErr;
+          }
+        }
+      }
+
+      if (!preferDom) {
+        return {
+          ok: false,
+          skipped: true,
+          reason: "channel_not_ready",
+          message: "Flow 通道尚未预热，请在 Flow 页面手动发一次 \"hi\" 以激活 API 通道（激活后每 55–65 分钟自动保活）。"
+        };
+      }
+
+      // 2) Fallback to DOM chat submission to mint/refresh X-Server-Token (only when tab isn't focused by user unless manual).
+      const liveTab = await chrome.tabs.get(tabId).catch(() => null);
+      if (!manual && liveTab && (await isTabFocusedByUser(liveTab))) {
+        return {
+          ok: false,
+          skipped: true,
+          reason: "tab_active_deferred",
+          message: "检测到你正在查看 Flow 页面，本次 DOM 通道刷新已顺延 5 分钟。"
+        };
+      }
+
+      // Only reuse a chatId proven to be a real browser /chat/<uuid> route (never an unverified API UUID).
+      const domTargetChatId = storedDomChatId ?? currentPageChatId ?? null;
+
+      const sendViaDom = async (targetChatId) => {
+        const landedProbe = await this.ensureKeepaliveChatPage(tabId, projectId, targetChatId, signal);
+        return {
+          landedUrl: landedProbe.url,
+          domRes: await callFlowDriver(
+            tabId,
+            "domSendChatMessage",
+            {
+              text: message,
+              timeoutMs: 42_000
+            },
+            48_000,
+            signal
+          )
+        };
+      };
+
+      let outcome;
+      try {
+        outcome = await sendViaDom(domTargetChatId);
+      } catch (err) {
+        if (domTargetChatId) {
+          await clearStoredKey(DOM_KEEPALIVE_CHAT_STORAGE_KEY);
+          outcome = await sendViaDom(null);
+        } else {
+          throw err;
+        }
+      }
+
+      const { domRes, landedUrl } = outcome;
+      const resolvedDomChatId = domRes.chatId ?? chatIdFromUrl(landedUrl ?? "") ?? null;
+      if (resolvedDomChatId) {
+        await storeDomKeepaliveChatId(resolvedDomChatId);
+      }
+
+      return {
+        ok: true,
+        skipped: false,
+        method: "dom",
+        projectId,
+        chatId: resolvedDomChatId,
+        landedUrl,
+        reusedChat: Boolean(storedDomChatId && resolvedDomChatId === storedDomChatId),
+        submittedVia: domRes.submittedVia ?? null,
+        hasChannelSeed: Boolean(domRes.hasChannelSeed),
+        observedChannelRequests: domRes.observedChannelRequests ?? 0,
+        fallbackFromStaleApi: Boolean(apiAttemptError),
+        elapsedMs: domRes.elapsedMs ?? 0,
+        message: domRes.hasChannelSeed
+          ? `DOM 发送 "${message}" 成功并已刷新通道（${domRes.submittedVia ?? "ok"}）`
+          : `DOM 已触发发送 "${message}"（${domRes.submittedVia ?? "ok"}）`
+      };
+    } finally {
+      releaseProjectLock();
+    }
   }
 
   async executeJob(job, ctx) {

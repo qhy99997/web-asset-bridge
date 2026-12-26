@@ -17,13 +17,27 @@ import {
   reinjectSiteScripts,
   sendTabMessageWithTimeout,
   sleep,
-  throwIfAborted
+  throwIfAborted,
+  waitForTabComplete
 } from "./tab-utils.js";
 
 const FLOWMUSIC_TAB_PATTERNS = ["https://www.flowmusic.app/*", "https://flowmusic.app/*"];
 const FLOWMUSIC_TAB_RELOAD_HINT =
   "点击扩展弹窗顶部的「一键修复与重连」，或在 https://www.flowmusic.app/ 页面刷新后稍等 1 秒重试。";
 const FORMAT_TO_EXT = { wav: ".wav", m4a: ".m4a" };
+const FLOWMUSIC_KEEPALIVE_RELOAD_COOLDOWN_MS = 10 * 60_000;
+const lastKeepaliveReloadAt = new Map();
+
+async function isTabFocusedByUser(tab) {
+  if (!tab?.active) return false;
+  if (tab.windowId === undefined) return true;
+  try {
+    const win = await chrome.windows.get(tab.windowId);
+    return Boolean(win?.focused);
+  } catch {
+    return Boolean(tab.active);
+  }
+}
 
 function stripUrlQueryAndHash(raw) {
   if (!raw) return undefined;
@@ -632,6 +646,156 @@ export class FlowMusicSiteAdapter {
         ...(generated.elapsedMs !== undefined ? { elapsedMs: generated.elapsedMs } : {}),
         clips: uploadedMeta
       }
+    };
+  }
+
+  async keepaliveFlowMusic(options = {}) {
+    const signal = options.signal;
+    const candidateTabs = await findOrderedFlowMusicTabs();
+    if (candidateTabs.length === 0) {
+      return {
+        ok: false,
+        skipped: true,
+        refreshed: false,
+        reason: "no_flowmusic_tab",
+        message: "未打开 Flow Music 标签页，跳过"
+      };
+    }
+
+    if (conversationLockQueues.size > 0) {
+      return {
+        ok: false,
+        skipped: true,
+        refreshed: false,
+        reason: "music_busy",
+        message: "Flow Music 正有音频任务运行中，跳过"
+      };
+    }
+
+    const before = await this.checkReadiness({
+      verifyAuth: true,
+      autoRecover: true,
+      autoOpen: false,
+      allowReload: false,
+      signal
+    });
+    if (before.ready) {
+      return {
+        ok: true,
+        skipped: false,
+        refreshed: false,
+        reason: "already_ready",
+        ...(before.accountHint ? { accountHint: before.accountHint } : {}),
+        message: "Flow Music 会话有效"
+      };
+    }
+
+    // Do not reload if the tab is explicitly on a login page waiting for manual sign-in.
+    if (
+      before.status === "auth_required" &&
+      /sign-in page|登录页/i.test(before.error?.message ?? "")
+    ) {
+      return {
+        ok: false,
+        skipped: true,
+        refreshed: false,
+        reason: "on_login_page",
+        message: "Flow Music 位于登录页，需手动登录"
+      };
+    }
+
+    const targetTabId = before.tabId ?? candidateTabs[0]?.id;
+    if (targetTabId === undefined) {
+      return {
+        ok: false,
+        skipped: true,
+        refreshed: false,
+        reason: "no_tab_id",
+        message: "未定位到可刷新的 Flow Music 标签页"
+      };
+    }
+
+    const liveTab = await chrome.tabs.get(targetTabId).catch(() => null);
+    if (!liveTab || liveTab.id === undefined) {
+      return {
+        ok: false,
+        skipped: true,
+        refreshed: false,
+        reason: "tab_gone",
+        message: "Flow Music 标签页已关闭"
+      };
+    }
+
+    if (await isTabFocusedByUser(liveTab)) {
+      return {
+        ok: false,
+        skipped: true,
+        refreshed: false,
+        reason: "tab_active_skipped",
+        message: "正在浏览 Flow Music 页面，跳过后台静默刷新"
+      };
+    }
+
+    const now = Date.now();
+    const prevReloadAt = lastKeepaliveReloadAt.get(liveTab.id) ?? 0;
+    if (now - prevReloadAt < FLOWMUSIC_KEEPALIVE_RELOAD_COOLDOWN_MS) {
+      return {
+        ok: false,
+        skipped: true,
+        refreshed: false,
+        reason: "reload_cooldown",
+        message: "Flow Music 刚刷新过，冷却期内跳过"
+      };
+    }
+
+    lastKeepaliveReloadAt.set(liveTab.id, now);
+    if (typeof this.deps?.clearAuthSeed === "function") {
+      try {
+        await this.deps.clearAuthSeed();
+      } catch {
+      }
+    }
+
+    try {
+      await chrome.tabs.reload(liveTab.id);
+      await waitForTabComplete(liveTab.id, 18_000, signal);
+      await sleep(1800, signal);
+      const reloadedTab = await chrome.tabs.get(liveTab.id).catch(() => liveTab);
+      await ensureTabReadyForMessaging(reloadedTab, { signal, allowReload: false });
+    } catch (err) {
+      return {
+        ok: false,
+        skipped: false,
+        refreshed: true,
+        reason: "reload_failed",
+        message: `Flow Music 后台刷新异常：${err instanceof Error ? err.message : String(err)}`
+      };
+    }
+
+    const after = await this.checkReadiness({
+      verifyAuth: true,
+      autoRecover: true,
+      autoOpen: false,
+      allowReload: false,
+      signal
+    });
+    if (after.ready) {
+      return {
+        ok: true,
+        skipped: false,
+        refreshed: true,
+        reason: "token_refreshed",
+        ...(after.accountHint ? { accountHint: after.accountHint } : {}),
+        message: "Flow Music 后台静默刷新续期成功"
+      };
+    }
+
+    return {
+      ok: false,
+      skipped: false,
+      refreshed: true,
+      reason: after.status ?? "refresh_incomplete",
+      message: after.error?.message ?? "Flow Music 后台刷新后仍未就绪，请检查登录状态"
     };
   }
 }

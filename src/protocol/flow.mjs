@@ -22,6 +22,7 @@ export const FLOW_UPSCALE_EXTRA_HEADERS = Object.freeze({
   "x-goog-ext-353267353-jspb": "[null,null,null,376118]"
 });
 
+export const FLOW_CHAT_RECAPTCHA_ACTION = "CHAT_GENERATION";
 export const FLOW_UPSCALE_RECAPTCHA_ACTION = "IMAGE_GENERATION";
 export const FLOW_IMAGE_RESOLUTIONS = Object.freeze(["1k", "2k", "4k", "8k"]);
 export const FLOW_UPSCALE_TIER_ENUM = Object.freeze({ "4k": 2, "8k": 3 });

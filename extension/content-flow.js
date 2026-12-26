@@ -73,7 +73,7 @@
 
   function cancelFlowDriverRpc(id, reason) {
     if (!id) return;
-    postToMainWorld({ type: "flow_rpc_cancel", id, ...(reason ? { reason } : {}) });
+    postToMainWorld({ type: "flow_rpc_cancel_v2", id, ...(reason ? { reason } : {}) });
     const pending = pendingFlowRpc.get(id);
     if (pending) {
       pendingFlowRpc.delete(id);
@@ -96,12 +96,12 @@
       const budget = timeoutMs && timeoutMs > 0 ? timeoutMs : DEFAULT_FLOW_RPC_TIMEOUT_MS;
       const timer = window.setTimeout(() => {
         pendingFlowRpc.delete(id);
-        postToMainWorld({ type: "flow_rpc_cancel", id, reason: `Timed out after ${budget}ms` });
+        postToMainWorld({ type: "flow_rpc_cancel_v2", id, reason: `Timed out after ${budget}ms` });
         reject(new FlowRpcError({ code: "TIMEOUT", message: `Flow page RPC "${method}" timed out.` }));
       }, budget);
       pendingFlowRpc.set(id, { resolve, reject, timer });
       try {
-        postToMainWorld({ type: "flow_rpc", id, method, params: params ?? {} });
+        postToMainWorld({ type: "flow_rpc_v2", id, method, params: params ?? {} });
       } catch (err) {
         window.clearTimeout(timer);
         pendingFlowRpc.delete(id);
@@ -120,6 +120,11 @@
     try {
       const reply = await chrome.runtime.sendMessage({ type: "flow:get_seed" });
       if (reply?.seed) restoreFlowSeedToMainWorld(reply.seed);
+    } catch {
+    }
+    try {
+      const hintReply = await chrome.runtime.sendMessage({ type: "flow:get_recaptcha_hint" });
+      if (hintReply?.hint) postToMainWorld({ type: "restore_recaptcha_hint", hint: hintReply.hint });
     } catch {
     }
   }
@@ -325,7 +330,7 @@
     const data = event.data;
     if (!data || data.channel !== BRIDGE_CHANNEL) return;
 
-    if (data.type === "flow_rpc_result" && typeof data.id === "string") {
+    if ((data.type === "flow_rpc_result_v2" || data.type === "flow_rpc_result") && typeof data.id === "string") {
       if (!isFlowTopFrame()) return;
       const pending = pendingFlowRpc.get(data.id);
       if (!pending) return;
@@ -367,6 +372,12 @@
     if (data.type === "flow_channel_seed" && data.seed) {
       if (!isFlowTopFrame() || !isValidFlowSeedPayload(data.seed)) return;
       void safeSendRuntimeMessage({ type: "flow:seed_harvested", seed: data.seed });
+      return;
+    }
+
+    if (data.type === "flow_recaptcha_hint" && data.hint) {
+      if (!isFlowTopFrame()) return;
+      void safeSendRuntimeMessage({ type: "flow:recaptcha_hint_harvested", hint: data.hint });
       return;
     }
 

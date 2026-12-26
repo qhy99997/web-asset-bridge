@@ -81,13 +81,17 @@
       <section class="card compact-card">
         <div class="section-header">
           <div>
-            <h2>空闲随机保活</h2>
-            <span id="keepalive-detail" class="site-sub">默认开启 · 空闲时每隔 20–40 分钟随机轻保活防休眠</span>
+            <h2>定时保活（Flow / Music）</h2>
+            <span id="keepalive-detail" class="site-sub">默认开启 · 每 55–65 分钟 Flow 静默发 "hi"，Music 令牌过期自动后台刷新</span>
           </div>
-          <label class="switch" title="空闲时随机每隔 20–40 分钟轻保活（有任务或当前浏览时不打扰）">
+          <label class="switch" title="空闲时随机每隔 55–65 分钟：Flow 同会话静默发 hi，Flow Music 令牌失效自动后台刷新（未开页跳过，任务中不打扰）">
             <input id="keepalive-toggle" type="checkbox" checked />
             <span class="slider"></span>
           </label>
+        </div>
+        <p id="keepalive-status" class="detail-text hidden"></p>
+        <div class="actions-row">
+          <button id="keepalive-now-btn" type="button" class="btn btn-secondary">立即执行保活</button>
         </div>
       </section>
 

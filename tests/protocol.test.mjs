@@ -11,6 +11,7 @@ import {
   computeNextIdleKeepaliveMs,
   EXTENSION_ID,
   EXTENSION_MANIFEST_KEY,
+  FLOW_KEEPALIVE_MESSAGE,
   IDLE_KEEPALIVE_MAX_MINUTES,
   IDLE_KEEPALIVE_MIN_MINUTES,
   inspectAudioBytes,
@@ -62,9 +63,12 @@ test("manifest.json and plugin.json reference existing icons and scripts", () =>
 });
 
 test("computeNextIdleKeepaliveMs returns randomized delay within configured range", () => {
-  assert.equal(computeNextIdleKeepaliveMs(IDLE_KEEPALIVE_MIN_MINUTES, IDLE_KEEPALIVE_MAX_MINUTES, () => 0), 20 * 60_000);
-  assert.equal(computeNextIdleKeepaliveMs(IDLE_KEEPALIVE_MIN_MINUTES, IDLE_KEEPALIVE_MAX_MINUTES, () => 0.5), 30 * 60_000);
-  assert.equal(computeNextIdleKeepaliveMs(IDLE_KEEPALIVE_MIN_MINUTES, IDLE_KEEPALIVE_MAX_MINUTES, () => 1), 40 * 60_000);
+  assert.equal(IDLE_KEEPALIVE_MIN_MINUTES, 55);
+  assert.equal(IDLE_KEEPALIVE_MAX_MINUTES, 65);
+  assert.equal(FLOW_KEEPALIVE_MESSAGE, "hi");
+  assert.equal(computeNextIdleKeepaliveMs(IDLE_KEEPALIVE_MIN_MINUTES, IDLE_KEEPALIVE_MAX_MINUTES, () => 0), 55 * 60_000);
+  assert.equal(computeNextIdleKeepaliveMs(IDLE_KEEPALIVE_MIN_MINUTES, IDLE_KEEPALIVE_MAX_MINUTES, () => 0.5), 60 * 60_000);
+  assert.equal(computeNextIdleKeepaliveMs(IDLE_KEEPALIVE_MIN_MINUTES, IDLE_KEEPALIVE_MAX_MINUTES, () => 1), 65 * 60_000);
   assert.equal(computeNextIdleKeepaliveMs(15, 10, () => 0.8), 15 * 60_000);
 });
 
