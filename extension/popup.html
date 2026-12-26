@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Web Asset Bridge</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <div class="container">
+      <header class="header">
+        <div class="brand">
+          <img src="icons/icon48.png" alt="" class="logo" />
+          <div>
+            <h1>Web Asset Bridge</h1>
+            <p id="conn-meta" class="subtitle">正在检测本地守护进程...</p>
+          </div>
+        </div>
+        <span id="overall-badge" class="pill pill-gray">OFF</span>
+      </header>
+
+      <section class="hero-actions">
+        <button id="repair-btn" type="button" class="btn btn-primary btn-full">
+          一键修复与重连
+        </button>
+        <p id="repair-feedback" class="feedback-line hidden"></p>
+      </section>
+
+      <section class="card site-card">
+        <div class="section-header">
+          <div>
+            <h2>Google Flow</h2>
+            <span class="site-sub">2K / 4K / 8K 图像生成</span>
+          </div>
+          <div class="pill-group">
+            <span id="flow-badge" class="pill pill-gray">检测中</span>
+            <span id="flow-channel-badge" class="pill pill-gray hidden">通道</span>
+          </div>
+        </div>
+        <p id="flow-detail" class="detail-text">正在读取标签页状态...</p>
+        <div class="actions-row">
+          <button id="open-flow-btn" type="button" class="btn btn-secondary">打开 Flow</button>
+          <button id="verify-flow-btn" type="button" class="btn btn-ghost">刷新检测</button>
+        </div>
+      </section>
+
+      <section class="card site-card">
+        <div class="section-header">
+          <div>
+            <h2>Flow Music</h2>
+            <span class="site-sub">48kHz WAV / M4A 音乐与声景</span>
+          </div>
+          <span id="flowmusic-badge" class="pill pill-gray">检测中</span>
+        </div>
+        <p id="flowmusic-detail" class="detail-text">正在读取标签页状态...</p>
+        <div class="actions-row">
+          <button id="open-flowmusic-btn" type="button" class="btn btn-secondary">打开 Flow Music</button>
+          <button id="verify-flowmusic-btn" type="button" class="btn btn-ghost">刷新检测</button>
+        </div>
+      </section>
+
+      <section class="card compact-card">
+        <div class="stats-bar">
+          <div class="stat-item">
+            <span class="stat-label">运行中</span>
+            <strong id="stat-running" class="stat-value">0</strong>
+          </div>
+          <div class="stat-item">
+            <span class="stat-label">排队</span>
+            <strong id="stat-queued" class="stat-value">0</strong>
+          </div>
+          <div class="stat-item">
+            <span class="stat-label">已完成</span>
+            <strong id="stat-completed" class="stat-value">0</strong>
+          </div>
+        </div>
+        <div id="active-job-box" class="job-box hidden"></div>
+        <div id="error-box" class="error-box hidden"></div>
+      </section>
+
+      <section class="card compact-card">
+        <div class="section-header">
+          <div>
+            <h2>空闲随机保活</h2>
+            <span id="keepalive-detail" class="site-sub">默认开启 · 空闲时每隔 20–40 分钟随机轻保活防休眠</span>
+          </div>
+          <label class="switch" title="空闲时随机每隔 20–40 分钟轻保活（有任务或当前浏览时不打扰）">
+            <input id="keepalive-toggle" type="checkbox" checked />
+            <span class="slider"></span>
+          </label>
+        </div>
+      </section>
+
+      <details id="manual-drawer" class="drawer">
+        <summary>
+          <span>手动连接与 Token 配置（自动配对降级兜底）</span>
+          <span id="pairing-mode-tag" class="drawer-tag">检测中</span>
+        </summary>
+        <div class="drawer-body">
+          <div class="form-row">
+            <label for="addr-input">守护服务地址</label>
+            <input id="addr-input" type="text" placeholder="127.0.0.1:18923" autocomplete="off" />
+          </div>
+          <div class="form-row">
+            <label for="token-input">配对 Token</label>
+            <div class="token-group">
+              <input
+                id="token-input"
+                type="password"
+                placeholder="运行 wab setup --copy-token 获取"
+                autocomplete="off"
+              />
+              <button id="toggle-token-btn" type="button" class="btn-icon">显示</button>
+            </div>
+          </div>
+          <div class="actions-row">
+            <button id="save-btn" type="button" class="btn btn-secondary">保存并重连</button>
+            <span id="save-feedback" class="feedback"></span>
+          </div>
+        </div>
+      </details>
+
+      <details id="capture-drawer" class="drawer">
+        <summary>
+          <span>开发者工具：协议校准录样</span>
+          <span id="capture-summary-tag" class="drawer-tag">0 条</span>
+        </summary>
+        <div class="drawer-body">
+          <div class="section-header">
+            <span class="hint-text">开启后在站点手动操作即可采集脱敏请求样本</span>
+            <label class="switch">
+              <input id="capture-toggle" type="checkbox" />
+              <span class="slider"></span>
+            </label>
+          </div>
+          <div class="actions-row">
+            <button id="export-captures-btn" type="button" class="btn btn-secondary">导出 JSON</button>
+            <button id="clear-captures-btn" type="button" class="btn btn-danger">清空</button>
+          </div>
+        </div>
+      </details>
+    </div>
+
+    <script src="popup.js"></script>
+  </body>
+</html>

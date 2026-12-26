@@ -1,0 +1,12 @@
+{
+  "name": "web-asset-bridge",
+  "displayName": "Web Asset Bridge",
+  "version": "0.3.0",
+  "description": "Local bridge connecting AI agents to Google Flow (2K/4K/8K images) and Google Flow Music (48kHz WAV/M4A music & ambient SFX) via a self-healing loopback daemon, CLI, Native Messaging auto-pairing, and Chrome/Edge MV3 extension.",
+  "logo": "extension/icons/icon128.png",
+  "suggestedPrompts": [
+    "Run wab doctor to check Web Asset Bridge daemon and site readiness",
+    "Generate a 4K 16:9 image with Google Flow via Web Asset Bridge",
+    "Generate a 60s instrumental WAV background track with Google Flow Music"
+  ]
+}

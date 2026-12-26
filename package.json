@@ -1,0 +1,26 @@
+{
+  "name": "web-asset-bridge",
+  "version": "0.3.0",
+  "description": "Local bridge connecting AI agents to web asset generators via a self-healing loopback daemon, CLI, Native Messaging host, and Chrome/Edge MV3 extension.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "wab": "./bin/wab.mjs",
+    "wab-daemon": "./bin/wab-daemon.mjs",
+    "wab-native-host": "./bin/wab-native-host.mjs"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs"
+  },
+  "files": [
+    "plugin.json",
+    "bin/",
+    "src/",
+    "extension/",
+    "skills/",
+    "tests/",
+    "README.md"
+  ]
+}
